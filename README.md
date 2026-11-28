@@ -58,7 +58,7 @@ Two engines, and the setup wizard offers you both instead of quietly defaulting.
 
 backtalk writes tiny state files while it listens, thinks, and speaks, so anything can watch them and react in real time.
 
-- **[ai-visualizer](https://github.com/jaredrhod/ai-visualizer)** is the matching face: four full-screen visualizers, including the living circuit board from my videos. Point its `bus_dir` at this folder (or set `signals_dir` here to its folder) and it performs your actual conversation, idling, listening, thinking, and speaking along with the voice.
+- **[ai-visualizer](https://github.com/jaredrhod/ai-visualizer)** is the matching face: four full-screen visualizers, including the living circuit board from my videos. Point its `bus_dir` at this folder (or set `signals_dir` here to its folder) and it performs your actual conversation, idling, listening, thinking, and speaking along with the voice. backtalk also publishes the conversation (`.voice_feed`) and whether it's waiting on you (`.voice_ask`), and reads typed lines back from `.voice_inbox`, so the face's chat bar shows the chat, pops open when you're needed, and lets you type replies.
 - **[barehands](https://github.com/jaredrhod/barehands)**: point `barehands_state_dir` at its `state/` folder and the on-screen ring becomes your agent's face, breathing while idle, spinning while thinking, and pulsing with the voice while it talks.
 
 Mind ([ai-memory-vault](https://github.com/jaredrhod/ai-memory-vault)), mouth (this), face (ai-visualizer), hands (barehands).

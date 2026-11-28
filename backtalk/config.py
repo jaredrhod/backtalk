@@ -42,6 +42,10 @@ DEFAULTS = {
     # Display name, used in logs and to build the quit phrases
     # ("goodbye <name>" hangs up). Match your agent's actual name.
     "name": "Assistant",
+    # Which backend thinks for the voice: "claude" (Claude Code via the
+    # Claude Agent SDK) or "copilot" (GitHub Copilot via the Copilot
+    # SDK, billed to your Copilot subscription). See brain_copilot.py.
+    "brain": "claude",
     # The brain. Full model id ON PURPOSE — never a bare alias like
     # "sonnet": the SDK resolves aliases through its own bundled CLI and
     # can silently land on an older model. The fast tier is most of the
