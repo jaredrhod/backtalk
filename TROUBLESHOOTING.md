@@ -68,6 +68,10 @@ permission_mode "ask": gated tools pause the turn and route to a spoken
                        (_MIC, ptt/open) is a separate axis: one loop,
                        the open mic joins the wait-set in "open" mode,
                        and the talk key works in both
+chat feed: signals.feed/set_ask write .voice_feed/.voice_ask for a
+           face's chat bar; _inbox_reader drains .voice_inbox (written
+           by the face's locked /say) into the SAME typed_q as the
+           terminal, so a typed-in-the-face line is a normal typed turn
 ```
 
 Three land mines with warning signs on them; do not "simplify" these away:

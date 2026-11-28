@@ -350,8 +350,12 @@ class Mouth:
     def speaking(self) -> bool:
         return self._speaking.is_set()
 
-    def say(self, text: str):
-        """Queue text (split to sentences) for speech."""
+    def say(self, text: str, feed_kind: str | None = "agent"):
+        """Queue text (split to sentences) for speech. feed_kind tags the
+        line for a face's chat bar (None keeps it off the feed)."""
+        if feed_kind:
+            from backtalk import signals
+            signals.feed(feed_kind, text)
         for s in split_sentences(text):
             self._q.put((s, None))
 
