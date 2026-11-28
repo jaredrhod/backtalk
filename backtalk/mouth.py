@@ -487,6 +487,15 @@ class Mouth:
                 break
         if rate is None:
             return
+        from backtalk import remote
+        if remote.routing():
+            # A remote page (phone, another computer) has the voice: collect
+            # the whole chunk and hand it over instead of the speakers.
+            if directions:
+                signals.direction(directions)
+            rest = [p for _, p in gen]
+            remote.publish(rate, np.concatenate(head + rest))
+            return
         try:
             out = self._get_out(rate)
             # AUDIO STARTS HERE: the head buffer is full and the first write

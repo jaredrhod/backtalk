@@ -754,6 +754,8 @@ async def amain():
     typed_q: "queue.Queue[str]" = queue.Queue()
     threading.Thread(target=_typed_reader, args=(typed_q,), daemon=True).start()
     threading.Thread(target=_inbox_reader, args=(typed_q,), daemon=True).start()
+    from backtalk import remote
+    remote.start(typed_q)
     typed_fut: asyncio.Future | None = None
 
     async def run_console(verb):
