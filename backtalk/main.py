@@ -1041,6 +1041,8 @@ async def amain():
                 mic_fut = None
                 if g != _MIC["gen"]:
                     continue             # captured before a switch
+                if text:
+                    remote.mark_pc()
                 if text and not await handle(text):
                     return
                 continue
@@ -1086,6 +1088,7 @@ async def amain():
                     log("[ptt] (tap or empty — ignored)")
                     signals.set_state("idle")
                     continue
+                remote.mark_pc()
                 if not await handle(text, spoke_from=press_t):
                     return
     except KeyboardInterrupt:

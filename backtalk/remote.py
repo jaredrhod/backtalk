@@ -27,19 +27,33 @@ _DIR = os.path.join(CFG["signals_dir"], ".voice_remote")
 _IN = os.path.join(_DIR, "in")
 _OUT = os.path.join(_DIR, "out")
 _ACTIVE = os.path.join(_DIR, "active")
+_PHONE = os.path.join(_DIR, "last_phone")   # touched by the gateway on each phone line
 _FRESH_S = 6.0          # the page polls every 0.7s, so this is generous
 _KEEP_S = 300.0
 _MAX_S = 60.0           # longest recording we will transcribe
 _lock = threading.Lock()
 _last_n = 0
+_pc_t = 0.0
+
+
+def mark_pc():
+    """The PC microphone or talk key just produced a line: answer here."""
+    global _pc_t
+    _pc_t = time.time()
 
 
 def routing() -> bool:
-    """True while a remote page wants the voice (heartbeat is fresh)."""
+    """True while a remote page wants the voice (heartbeat is fresh) and the
+    latest input came from it, not from this computer's microphone."""
     try:
-        return time.time() - os.path.getmtime(_ACTIVE) < _FRESH_S
+        if time.time() - os.path.getmtime(_ACTIVE) >= _FRESH_S:
+            return False
     except OSError:
         return False
+    try:
+        return os.path.getmtime(_PHONE) >= _pc_t
+    except OSError:
+        return _pc_t == 0.0
 
 
 def publish(rate: int, pcm: np.ndarray):
