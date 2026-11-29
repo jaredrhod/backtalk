@@ -356,8 +356,21 @@ class Mouth:
         if feed_kind:
             from backtalk import signals
             signals.feed(feed_kind, text)
+        if self._silent():
+            return
         for s in split_sentences(text):
             self._q.put((s, None))
+
+    def _silent(self) -> bool:
+        """Silent mode (a UI toggle): replies stay in the chat panel and are
+        never spoken. The bus is parked as if a reply just finished."""
+        from backtalk import signals
+        if not signals.pref("silent"):
+            return False
+        signals.static_stop()
+        signals.set_state("idle")
+        signals.reply_done()
+        return True
 
     def say_chunk(self, text: str, directions=None):
         """Queue text as ONE TTS request, no sentence splitting — fuller
@@ -368,7 +381,7 @@ class Mouth:
         published on the signal bus when this chunk's audio STARTS, which
         is why they travel with it instead of firing at parse time."""
         text = text.strip()
-        if text:
+        if text and not self._silent():
             self._q.put((text, directions or None))
 
     def shut_up(self):

@@ -66,6 +66,22 @@ _RATE_LIMIT_FILE = os.path.join(_DIR, ".voice_rate_limits")
 _FEED_FILE = os.path.join(_DIR, ".voice_feed")
 _ASK_FILE = os.path.join(_DIR, ".voice_ask")
 _INBOX_FILE = os.path.join(_DIR, ".voice_inbox")
+_PREFS_FILE = os.path.join(_DIR, ".voice_prefs")   # written by the face server: mute_thinking, silent
+_prefs_cache: tuple[float, dict] = (0.0, {})
+
+
+def pref(key: str) -> bool:
+    """A UI toggle from .voice_prefs, re-read only when the file changes."""
+    global _prefs_cache
+    try:
+        m = os.path.getmtime(_PREFS_FILE)
+        if m != _prefs_cache[0]:
+            with open(_PREFS_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            _prefs_cache = (m, data if isinstance(data, dict) else {})
+    except (OSError, ValueError):
+        _prefs_cache = (0.0, {})
+    return bool(_prefs_cache[1].get(key))
 
 _BH = CFG.get("barehands_state_dir") or ""
 _BH_STATE = os.path.join(_BH, "state") if _BH else ""
@@ -315,6 +331,11 @@ def static_start():
     global _static_proc
     if not _THINKING_SOUND or not os.path.exists(_THINKING_SOUND):
         return
+    if pref("mute_thinking"):
+        return
+    from backtalk import remote
+    if remote.routing():
+        return              # the phone has the voice: keep this PC quiet
     static_stop()
     cmd = _player_cmd(_THINKING_SOUND)
     if not cmd:
