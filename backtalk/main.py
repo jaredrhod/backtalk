@@ -62,8 +62,14 @@ import threading
 import time
 
 from backtalk import signals
-from backtalk.brain import WarmBrain
 from backtalk.config import CFG
+
+if CFG.get("brain") == "copilot":
+    from backtalk import brain_copilot as _brain_mod
+    from backtalk.brain_copilot import CopilotBrain as WarmBrain
+else:
+    from backtalk import brain as _brain_mod
+    from backtalk.brain import WarmBrain
 from backtalk.ears import (Ears, explain_audio_failure, record_held,
                            warm as warm_ears)
 from backtalk.mouth import Mouth
@@ -226,6 +232,7 @@ def make_permission_gate(mouth):
         if tool == "Bash":   # the FULL command always reaches the log
             log(f"[perm]   full command: {str((tool_input or {}).get('command', ''))[:2000]}")
         ask = f"Permission check. I want to {what}. Yes, no, or details?"
+        signals.set_ask("permission", f"I want to {what}.")
         if not _PERM["hinted"]:
             # the escape hatch announces itself exactly once, at the
             # moment it becomes relevant (a field case: a new user
@@ -233,7 +240,7 @@ def make_permission_gate(mouth):
             _PERM["hinted"] = True
             ask += (" And any time you're done with these checks, say "
                     "stop asking for permission.")
-        mouth.say(ask)
+        mouth.say(ask, feed_kind="ask")
         answer = None
         try:
             deadline = loop.time() + PERM_TIMEOUT_S
@@ -267,14 +274,16 @@ def make_permission_gate(mouth):
                     # not silence
                     log("[perm]   details requested")
                     mouth.say(f"The details: I want to {detail}. "
-                              "Yes or no?")
+                              "Yes or no?", feed_kind="ask")
                     deadline = loop.time() + PERM_TIMEOUT_S
                     continue
                 answer = got
         finally:
             _PERM["fut"] = None
+            signals.clear_ask("permission")
         if answer == _INTERRUPT_ANSWER:
             log("[perm]   turn interrupted, denied silently")
+            signals.feed("perm", "Interrupted, not done.")
             return PermissionResultDeny(
                 behavior="deny",
                 message="Interrupted by the user; the turn is being "
@@ -286,8 +295,10 @@ def make_permission_gate(mouth):
         signals.static_start()
         if approved:
             log("[perm]   approved by voice")
+            signals.feed("perm", "Approved.")
             return PermissionResultAllow(behavior="allow")
         log(f"[perm]   denied: {answer!r}")
+        signals.feed("perm", f"Denied: {answer[:200]}")
         return PermissionResultDeny(
             behavior="deny",
             message=f'Denied by voice. The user said: "{answer[:500]}"',
@@ -579,6 +590,20 @@ def _typed_reader(q: "queue.Queue[str]"):
                 sys.stdout.flush()
 
 
+def _inbox_reader(q: "queue.Queue[str]"):
+    """The face's chat bar -> typed messages (daemon thread). Same
+    channel as the terminal, so a line typed in the face is a normal
+    typed turn: it answers a pending permission ask, interrupts a reply,
+    and runs voice-console phrases, exactly like typing here."""
+    while True:
+        for line in signals.take_inbox():
+            line = _join_paste(line)
+            if line:
+                print(f"[chat]   {line}", flush=True)
+                q.put(line)
+        time.sleep(0.25)
+
+
 async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
     """First sentence ships alone (fast start); the rest go in
     2-sentence breaths — fuller chunks get livelier prosody (single
@@ -587,7 +612,7 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
     first = True
     batch: list[str] = []
     pending: list[str] = []          # directions waiting for their chunk
-
+    last = [""]                      # the newest spoken sentence
     def emit(raw: str):
         nonlocal first, batch, pending
         # STAGE DIRECTIONS: your agent may write <<anything>> inline. It is
@@ -605,6 +630,8 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
         s = " ".join(raw.replace("`", "").split()).strip()
         if not s:
             return
+        signals.feed("agent", s)
+        last[0] = s
         if first:
             log(f"[{NAME}] ({time.time()-t0:.1f}s to first) {s}"
                 + (f"  <directions: {pending}>" if pending else ""))
@@ -625,6 +652,9 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
         if batch:
             mouth.say_chunk(" ".join(batch), pending)
             pending = []
+        if last[0].rstrip("\"')").endswith("?"):
+            # the reply ended on a question: a face opens its chat bar
+            signals.set_ask("question", last[0])
         if first:
             # Zero sentences yielded (brain error / empty turn): nothing
             # will ever dequeue, so nothing resets the bus — park it here.
@@ -656,14 +686,14 @@ async def amain():
     resume_id = None
     if CFG.get("resume_last_session"):
         try:
-            from backtalk.brain import SESSION_FILE
-            with open(SESSION_FILE) as f:
+            with open(_brain_mod.SESSION_FILE) as f:
                 resume_id = f.read().strip() or None
         except OSError:
             resume_id = None
 
     mouth = Mouth()
     ears = Ears()
+    signals.reset_session_files()
     brain = WarmBrain(model=model,
                       can_use_tool=make_permission_gate(mouth),
                       resume_id=resume_id)
@@ -699,10 +729,12 @@ async def amain():
         kind = ("timed out" if isinstance(e, asyncio.TimeoutError)
                 else f"failed: {e!r}"[:220])
         log(f"[backtalk] BRAIN CONNECT {kind}")
+        _who = ("GitHub Copilot" if CFG.get("brain") == "copilot"
+                else "Claude Code")
         mouth.say("Bad news. The voice and the face are fine, but I "
-                  "couldn't reach my brain, the Claude Code session. "
+                  f"couldn't reach my brain, the {_who} session. "
                   "Check this window for the error. The usual causes: "
-                  "Claude Code isn't signed in, the internet is down, "
+                  f"{_who} isn't signed in, the internet is down, "
                   "or the plan is out of usage.")
         mouth.wait_done(timeout=30)
         raise SystemExit(1)
@@ -721,6 +753,9 @@ async def amain():
     speak_task: asyncio.Task | None = None
     typed_q: "queue.Queue[str]" = queue.Queue()
     threading.Thread(target=_typed_reader, args=(typed_q,), daemon=True).start()
+    threading.Thread(target=_inbox_reader, args=(typed_q,), daemon=True).start()
+    from backtalk import remote
+    remote.start(typed_q)
     typed_fut: asyncio.Future | None = None
 
     async def run_console(verb):
@@ -862,6 +897,8 @@ async def amain():
         told apart from speech that began before the ask even existed."""
         nonlocal speak_task
         log(f"[you]    {text}")
+        signals.feed("you", text)
+        signals.clear_ask("question")
         # A pending spoken permission ask owns the next utterance IF
         # that utterance started after the ask was posed. Speech that
         # began earlier is the user interrupting the turn, not
@@ -905,6 +942,7 @@ async def amain():
             return False
         if speak_task and not speak_task.done():
             log("[turn] interrupted mid-reply by new input")
+            signals.feed("sys", "Interrupted.")
             _deny_pending()          # an ask never outlives its turn
             speak_task.cancel()
             mouth.shut_up()
@@ -1003,6 +1041,8 @@ async def amain():
                 mic_fut = None
                 if g != _MIC["gen"]:
                     continue             # captured before a switch
+                if text:
+                    remote.mark_pc()
                 if text and not await handle(text):
                     return
                 continue
@@ -1013,6 +1053,7 @@ async def amain():
                              and not _PERM["fut"].done())
                 if speak_task and not speak_task.done() and not perm_wait:
                     log("[turn] interrupted mid-reply — key pressed")
+                    signals.feed("sys", "Interrupted.")
                     speak_task.cancel()          # the button = interrupt
                 # During a permission ask the TURN stays alive; the
                 # press only silences playback and records the answer.
@@ -1047,6 +1088,7 @@ async def amain():
                     log("[ptt] (tap or empty — ignored)")
                     signals.set_state("idle")
                     continue
+                remote.mark_pc()
                 if not await handle(text, spoke_from=press_t):
                     return
     except KeyboardInterrupt:
@@ -1058,6 +1100,7 @@ async def amain():
         mouth.shutdown()  # restores the music on Ctrl-C / crash paths too
         signals.static_stop()
         signals.set_state("idle")
+        signals.clear_ask()
         await brain.stop()
         log("[backtalk] hung up")
 
