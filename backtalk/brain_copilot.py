@@ -30,7 +30,7 @@ from copilot.session_events import (AssistantMessageData,
                                     AssistantUsageData, SessionErrorData,
                                     SessionIdleData, SessionUsageInfoData)
 
-from backtalk.config import CFG, DISCIPLINE
+from backtalk.config import CFG, DISCIPLINE, NO_WINDOW
 from backtalk.vlog import log
 
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s")
@@ -50,7 +50,7 @@ def _github_token() -> str | None:
         return None
     try:
         out = subprocess.run([gh, "auth", "token"], capture_output=True,
-                             text=True, timeout=15)
+                             text=True, timeout=15, creationflags=NO_WINDOW)
         return out.stdout.strip() or None
     except Exception:
         return None

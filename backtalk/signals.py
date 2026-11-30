@@ -54,7 +54,7 @@ import time
 
 import numpy as np
 
-from backtalk.config import CFG
+from backtalk.config import CFG, NO_WINDOW
 
 _DIR = CFG["signals_dir"]
 _STATE_FILE = os.path.join(_DIR, ".voice_state")
@@ -342,7 +342,8 @@ def static_start():
         return
     try:
         _static_proc = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW)
         with open(_LOADING_PID_FILE, "w") as f:
             f.write(str(_static_proc.pid))
     except OSError:

@@ -50,7 +50,7 @@ import threading
 import numpy as np
 import sounddevice as sd
 
-from backtalk.config import CFG
+from backtalk.config import CFG, NO_WINDOW
 from backtalk.vlog import log
 
 KOKORO_RATE = 24000
@@ -219,7 +219,8 @@ def _stream_elevenlabs(text: str, timeout: float):
         ["ffmpeg", "-loglevel", "quiet", "-i", "pipe:0",
          "-af", el["master"],
          "-f", "s16le", "-ar", str(EL_RATE), "-ac", "1", "pipe:1"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        creationflags=NO_WINDOW)
 
     feed_error: list = []
 

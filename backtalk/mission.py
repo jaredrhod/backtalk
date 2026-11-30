@@ -35,7 +35,7 @@ from copilot.session_events import (AssistantIntentData, AssistantMessageData,
                                     ToolExecutionStartData)
 
 from backtalk.brain_copilot import _github_token
-from backtalk.config import CFG
+from backtalk.config import CFG, popen_window_kwargs
 
 DIR = os.path.join(CFG["signals_dir"], ".voice_mission")
 MAX_EVENTS = 400
@@ -295,10 +295,6 @@ def launch(task: str, title: str = "", model: str = "", max_s: int = 0,
                    "self": selfish, "model": model, "max_s": max_s,
                    "then": then}, f)
     flags = 0
-    if os.name == "nt":
-        flags = (subprocess.DETACHED_PROCESS
-                 | subprocess.CREATE_NEW_PROCESS_GROUP
-                 | subprocess.CREATE_NO_WINDOW)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     # the runner's stderr is kept: a runner that dies silently is how a
     # mission ends up "lost" with no explanation
@@ -306,6 +302,14 @@ def launch(task: str, title: str = "", model: str = "", max_s: int = 0,
     popen = [sys.executable, "-m", "backtalk.mission", "run", mid]
     kw = dict(cwd=root, close_fds=True, stdin=subprocess.DEVNULL,
               stdout=errlog, stderr=errlog)
+    if os.name == "nt":
+        # NOT DETACHED_PROCESS: a runner with no console at all makes every
+        # console child it spawns without flags open a brand-new visible
+        # window. CREATE_NO_WINDOW gives it an invisible console those
+        # children inherit; minimized/normal give it a window of its own.
+        wkw = popen_window_kwargs()
+        flags = wkw.pop("creationflags") | subprocess.CREATE_NEW_PROCESS_GROUP
+        kw.update(wkw)
     try:
         # leave the caller's job object, or the runner dies when a tool
         # call that spawned it is interrupted
