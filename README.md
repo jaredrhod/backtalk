@@ -100,3 +100,12 @@ Free to use, and always will be. If this helped you out, you can buy me a coffee
 Copyright (c) 2026 Jared Rhodenizer.
 
 Licensed under the GNU Affero General Public License, version 3 or later (AGPL-3.0-or-later). **Use it in your business, commercially, for free.** Run it, change it, build your workflow on top of it, and charge for the work you do with it. The one rule is that it stays open: if you hand it to someone else, or run a modified version as a service other people use, your version ships under this same license with its source available. Credit me when you build on it. Want it inside a closed-source commercial product? Email license@jaredrhod.com. Full terms are in the LICENSE file and at https://www.gnu.org/licenses/agpl-3.0.html
+
+## Missions (live canvas)
+
+Say or type "start mission <task>" and a detached Copilot agent (the deep_model) runs the task while the voice line stays free. Any number of missions run in parallel, except that only one may edit Jarvis itself (task mentions jarvis, backtalk, visualizer, voice line, vault or barehands); a second one is refused. backtalk/mission.py streams each mission's thinking, tool calls, replies and a plain-English explanation every 5 minutes (mission_explain_s in backtalk.json) to .voice_mission/<id>/mission.json. The visualizer serves them at /missions and /mission?id=, and core.js draws one pill per mission next to the logo (spinner while running, title and latest intent as text, purple dot for self-edit missions); click one to open its docked panel. Say "stop all missions" to abort, "mission status" for a spoken update. Needs a restart of both the voice line and the visualizer server to pick up.
+
+### Steering missions by text message (optional)
+
+Off by default. To turn it on, add these to your untracked `backtalk.json`: `owner_name` (your first name), `sms_owner_number` (your mobile, international format, for example `+15551234567`), `sms_reader_script` (a PowerShell script that prints your inbound texts as `@@JSON@@[{"sid":..., "body":...}]` and accepts `-SinceMinutes N -From <number> -Json`) and `sms_twilio_module` (a PowerShell module with `Connect-TwilioService` and `Send-TwilioSms`). Texts from that number go to the newest running mission, or to a specific one with `8: text`, and you get a short text back. Never commit the number; `backtalk.json` is git-ignored.
+

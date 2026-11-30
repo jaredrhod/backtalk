@@ -352,6 +352,110 @@ def console_match(text):
     return None
 
 
+_MISSION_START = re.compile(
+    r"^\s*(?:jarvis[, ]+)?(?:start|launch|begin)\s+(?:a\s+|the\s+)?"
+    r"mission(?:\s*[:,]|\s+to|\s+on|\s+about)?\s+(.{8,})$",
+    re.I | re.S)
+
+
+_MISSION_TELL = re.compile(
+    r"^\s*(?:jarvis[, ]+)?(?:tell|message|update)\s+(?:the\s+)?"
+    r"(?:(?:latest|current|airplay\s*\w*)\s+)?missions?\s*[:,]?\s+(.{4,})$",
+    re.I | re.S)
+
+
+_NUMWORDS = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve "
+    "thirteen fourteen fifteen sixteen seventeen eighteen nineteen "
+    "twenty".split())}
+
+_MISSION_NUM = re.compile(
+    r"^\s*(?:jarvis[, ]+)?(?:(?:tell|message|update)\s+)?(?:the\s+)?"
+    r"mission\s+(\d{1,3}|[a-z]{3,9})\s*[:,]?\s+(.{4,})$", re.I | re.S)
+
+
+def mission_match(text):
+    """'start mission <task>' launches a background Copilot run on the
+    canvas; 'tell the mission <message>' steers the newest running one;
+    'mission 6 should <message>' steers that numbered one (numbers come
+    from mission.registry); 'stop all missions' ends them; 'mission
+    status' reports. Exact openers only."""
+    norm = " ".join(text.lower().split()).strip(" .,!?")
+    if norm in ("stop the mission", "stop mission", "abort the mission",
+                "cancel the mission", "stop all missions",
+                "stop the missions", "abort all missions"):
+        return ("stop", "")
+    if norm in ("mission status", "missions status", "status of the missions",
+                "how are the missions doing", "check the missions"):
+        return ("status", "")
+    m = _MISSION_START.match(text)
+    if m:
+        return ("start", m.group(1).strip())
+    m = _MISSION_NUM.match(text)
+    if m:
+        w = m.group(1).lower()
+        n = int(w) if w.isdigit() else _NUMWORDS.get(w)
+        if n:
+            return ("tellnum", (n, m.group(2).strip()))
+    m = _MISSION_TELL.match(text)
+    if m:
+        return ("tell", m.group(1).strip())
+    return None
+
+
+def _mission_status_line(mission):
+    run = mission.running_list()
+    allm = mission.all_missions(2 * 3600)
+    done = [m for m in allm if m["status"] == "done"]
+    bad = [m for m in allm if m["status"] in ("failed", "lost", "stopped")]
+    if not allm:
+        return "No missions, sir."
+    parts = [f"{len(run)} running"]
+    if done:
+        parts.append(f"{len(done)} finished")
+    if bad:
+        parts.append(f"{len(bad)} failed or stopped")
+    line = ", ".join(parts) + "."
+    for m in run[:3]:
+        line += f" {m.get('title', 'a mission')}: {m.get('intent') or 'working'}."
+    return line
+
+
+async def mission_watch(mouth, signals):
+    """Every 30 s compare mission states; announce each one that ends.
+    Missing heartbeats flip a run to 'lost' (mission.read) so a dead
+    runner never stays 'running' on the canvas."""
+    from backtalk import mission
+    seen = {}
+    first = True
+    while True:
+        try:
+            reg = mission.registry()
+            if first:
+                for e in reg:
+                    log(f"[mission] #{e['num']} {e['status']}: {e['title']}")
+                run = [e for e in reg if e["status"] == "running"]
+                if run:
+                    signals.feed("sys", "Running missions: " + ", ".join(
+                        f"{e['num']} {e['title']}" for e in run))
+            for m in mission.all_missions(3600):
+                prev = seen.get(m["id"])
+                seen[m["id"]] = m["status"]
+                if first or prev != "running" or m["status"] == "running":
+                    continue
+                title = m.get("title", "A mission")
+                word = {"done": "finished", "failed": "failed",
+                        "lost": "lost contact", "stopped": "was stopped"
+                        }.get(m["status"], m["status"])
+                signals.feed("sys", f"Mission {title}: {word}.")
+                if not mouth.speaking:
+                    mouth.say(f"Mission {title} {word}.")
+        except Exception as e:
+            log(f"[mission] watcher: {e}")
+        first = False
+        await asyncio.sleep(30)
+
+
 def _write_config_key(key, value):
     """The agent rewrites the config; the person never hand-edits it.
     Returns True on a persisted write. A file that fails to PARSE is
@@ -704,7 +808,17 @@ async def amain():
     log(f"[backtalk] up — agent={NAME} dir={CFG['agent_dir']} "
         f"model={brain.model} mic={mode} "
         f"(say 'goodbye {NAME.lower()}' to hang up)")
-    mouth.say(CFG["greeting"])
+    # The mission registry is read first: before the chat shows anything
+    # and before the greeting, so we say where we left off.
+    brief = ""
+    try:
+        from backtalk import mission as _mission
+        brief = _mission.resume_brief()
+    except Exception as e:
+        log(f"[mission] registry read failed: {e}")
+    if brief:
+        signals.feed("sys", brief)
+    mouth.say(CFG["greeting"] + (" " + brief if brief else ""))
 
     loop = asyncio.get_event_loop()
     # Warm the engines while the greeting plays: the STT model load and
@@ -756,8 +870,10 @@ async def amain():
     threading.Thread(target=_inbox_reader, args=(typed_q,), daemon=True).start()
     from backtalk import remote
     remote.start(typed_q)
+    from backtalk import smsbridge
+    smsbridge.start()
     typed_fut: asyncio.Future | None = None
-
+    mission_task = asyncio.create_task(mission_watch(mouth, signals))
     async def run_console(verb):
         """One voice-console verb. The current reply was already
         cancelled and awaited by handle(); the pipe gets drained here
@@ -962,6 +1078,45 @@ async def amain():
         verb = verb or console_match(text)
         if verb:
             await run_console(verb)
+            return True
+        mcmd = mission_match(text)
+        if mcmd:
+            from backtalk import mission
+            kind, arg = mcmd
+            if kind == "start":
+                mid, why = mission.launch(arg)
+                if mid:
+                    n = len(mission.running_list())
+                    mouth.say(f"Mission launched. {n} running now. Watch "
+                              "the icons top left, sir.")
+                else:
+                    mouth.say("Another mission is already working on "
+                              "Jarvis itself. Only one of those at a "
+                              "time. Research missions are unlimited.")
+            elif kind == "stop":
+                n = mission.stop()
+                mouth.say(f"Stopping {n} mission{'s' if n != 1 else ''}."
+                          if n else "Nothing is running.")
+            elif kind == "tell":
+                run = mission.running_list()
+                if run and mission.tell(run[-1]["id"], arg):
+                    mouth.say(f"Passed to {run[-1].get('title', 'the mission')}.")
+                else:
+                    mouth.say("No mission is running to tell, sir.")
+            elif kind == "tellnum":
+                num, msg = arg
+                mid, st = mission.num_to_id(num)
+                if not mid:
+                    mouth.say(f"There is no mission {num}, sir.")
+                elif st != "running":
+                    mouth.say(f"Mission {num} is {st}, sir. Nobody to tell.")
+                elif mission.tell(
+                        mid, f"New instruction from {CFG['owner_name']}: {msg}"):
+                    mouth.say(f"Passed to mission {num}.")
+                else:
+                    mouth.say(f"Mission {num} did not take it, sir.")
+            elif kind == "status":
+                mouth.say(_mission_status_line(mission))
             return True
         signals.set_state("thinking")
         signals.static_start()

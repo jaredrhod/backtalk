@@ -159,6 +159,20 @@ DEFAULTS = {
     #
     # NOT "stt_device" below, which is the Whisper COMPUTE device.
     "mic_device": "",
+    # Optional SMS -> mission bridge (backtalk/smsbridge.py). Off unless
+    # "sms_owner_number" is set to YOUR mobile in international format
+    # (e.g. "+15551234567"); only texts from that number are read and
+    # acks go back to it. "sms_reader_script" is a PowerShell script that
+    # prints inbound texts as "@@JSON@@[{sid, body}]" (args: -SinceMinutes
+    # N -From <number> -Json); "sms_twilio_module" is the Twilio PowerShell
+    # module exposing Connect-TwilioService and Send-TwilioSms. Keep the
+    # number in your untracked backtalk.json, never in the repo.
+    "sms_owner_number": "",
+    "sms_reader_script": "",
+    "sms_twilio_module": "",
+    # Your first name, used in text sent to missions ("New instruction
+    # from <owner_name>").
+    "owner_name": "the user",
     # Optional premium voice: ElevenLabs on YOUR key. The key NEVER
     # goes in a file: it's read from the macOS Keychain (item
     # `backtalk-elevenlabs`) or Linux secret-tool, with the
