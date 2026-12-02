@@ -25,6 +25,7 @@ adds is the spoken-delivery discipline below, which is about the MEDIUM
 """
 import json
 import os
+import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -42,6 +43,10 @@ DEFAULTS = {
     # Display name, used in logs and to build the quit phrases
     # ("goodbye <name>" hangs up). Match your agent's actual name.
     "name": "Assistant",
+    # Which backend thinks for the voice: "claude" (Claude Code via the
+    # Claude Agent SDK) or "copilot" (GitHub Copilot via the Copilot
+    # SDK, billed to your Copilot subscription). See brain_copilot.py.
+    "brain": "claude",
     # The brain. Full model id ON PURPOSE — never a bare alias like
     # "sonnet": the SDK resolves aliases through its own bundled CLI and
     # can silently land on an older model. The fast tier is most of the
@@ -155,6 +160,20 @@ DEFAULTS = {
     #
     # NOT "stt_device" below, which is the Whisper COMPUTE device.
     "mic_device": "",
+    # Optional SMS -> mission bridge (backtalk/smsbridge.py). Off unless
+    # "sms_owner_number" is set to YOUR mobile in international format
+    # (e.g. "+15551234567"); only texts from that number are read and
+    # acks go back to it. "sms_reader_script" is a PowerShell script that
+    # prints inbound texts as "@@JSON@@[{sid, body}]" (args: -SinceMinutes
+    # N -From <number> -Json); "sms_twilio_module" is the Twilio PowerShell
+    # module exposing Connect-TwilioService and Send-TwilioSms. Keep the
+    # number in your untracked backtalk.json, never in the repo.
+    "sms_owner_number": "",
+    "sms_reader_script": "",
+    "sms_twilio_module": "",
+    # Your first name, used in text sent to missions ("New instruction
+    # from <owner_name>").
+    "owner_name": "the user",
     # Optional premium voice: ElevenLabs on YOUR key. The key NEVER
     # goes in a file: it's read from the macOS Keychain (item
     # `backtalk-elevenlabs`) or Linux secret-tool, with the
@@ -207,7 +226,48 @@ DEFAULTS = {
     # CLAUDE.md covers the character. Use this for a note that belongs to
     # neither, e.g. a rule that only applies when it is speaking.
     "discipline_append": "",
+    # Console windows on Windows for the voice line, the face, the hands,
+    # the phone gateway and every mission runner: "hidden" (default, no
+    # window at all), "minimized" (a window on the taskbar you can open,
+    # e.g. to type a message to the voice line or watch it live) or
+    # "normal" (the old behavior, a visible window each). Whatever the
+    # mode, output still lands in files: logs/backtalk.log always, plus
+    # <home>/logs/*-console.log for each piece when hidden. Read by
+    # Start-Jarvis.ps1 / Restart-Jarvis.ps1 at launch and by
+    # mission.launch for each runner; takes effect on the next launch.
+    "console_window": "hidden",
 }
+
+CONSOLE_MODES = ("hidden", "minimized", "normal")
+
+
+def console_mode(cfg: dict | None = None) -> str:
+    mode = str((cfg or CFG).get("console_window") or "hidden").strip().lower()
+    return mode if mode in CONSOLE_MODES else "hidden"
+
+
+def popen_window_kwargs(mode: str | None = None) -> dict:
+    """subprocess.Popen kwargs that give a console child the configured
+    window: hidden = CREATE_NO_WINDOW (a real but invisible console its own
+    children inherit, so they never pop one either), minimized = a new
+    console shown minimized without stealing focus, normal = a new visible
+    console. Empty off Windows."""
+    if os.name != "nt":
+        return {}
+    mode = mode or console_mode()
+    if mode == "hidden":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    kw = {"creationflags": subprocess.CREATE_NEW_CONSOLE}
+    if mode == "minimized":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 7          # SW_SHOWMINNOACTIVE
+        kw["startupinfo"] = si
+    return kw
+
+
+# For helper tools (ffmpeg, ffplay, gh ...) that never need a window.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 # The spoken-delivery discipline — the MEDIUM half of what used to be a
 # persona. The CHARACTER half deliberately is not here: it's whatever

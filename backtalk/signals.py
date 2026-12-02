@@ -25,6 +25,15 @@ is the whole integration surface:
   .voice_loading_pid  exists while the thinking sound is playing
   .voice_rate_limits  JSON {window: {utilization, resets_at}} — only
                       written when show_usage is on
+  .voice_feed         JSON {session, items: [{id, ts, kind, text}]}, the
+                      last FEED_MAX conversation lines (kind: you | agent
+                      | ask | perm | sys) so a face can show the chat
+  .voice_ask          JSON {ts, kind, text}, exists ONLY while the agent
+                      is waiting on the person (kind: permission |
+                      question); a face opens its chat bar on it
+  .voice_inbox        READ here, written by a face: one JSON {ts, text}
+                      per line, typed in the face's chat bar. Each line
+                      becomes a typed turn, exactly like the terminal.
 
 Written to signals_dir (default: the repo root). Visualizers built on
 this contract just work.
@@ -40,11 +49,12 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
 
-from backtalk.config import CFG
+from backtalk.config import CFG, NO_WINDOW
 
 _DIR = CFG["signals_dir"]
 _STATE_FILE = os.path.join(_DIR, ".voice_state")
@@ -53,6 +63,25 @@ _LOADING_PID_FILE = os.path.join(_DIR, ".voice_loading_pid")
 _DIRECTION_FILE = os.path.join(_DIR, ".voice_direction")
 _REPLY_DONE_FILE = os.path.join(_DIR, ".voice_reply_done")
 _RATE_LIMIT_FILE = os.path.join(_DIR, ".voice_rate_limits")
+_FEED_FILE = os.path.join(_DIR, ".voice_feed")
+_ASK_FILE = os.path.join(_DIR, ".voice_ask")
+_INBOX_FILE = os.path.join(_DIR, ".voice_inbox")
+_PREFS_FILE = os.path.join(_DIR, ".voice_prefs")   # written by the face server: mute_thinking, silent
+_prefs_cache: tuple[float, dict] = (0.0, {})
+
+
+def pref(key: str) -> bool:
+    """A UI toggle from .voice_prefs, re-read only when the file changes."""
+    global _prefs_cache
+    try:
+        m = os.path.getmtime(_PREFS_FILE)
+        if m != _prefs_cache[0]:
+            with open(_PREFS_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            _prefs_cache = (m, data if isinstance(data, dict) else {})
+    except (OSError, ValueError):
+        _prefs_cache = (0.0, {})
+    return bool(_prefs_cache[1].get(key))
 
 _BH = CFG.get("barehands_state_dir") or ""
 _BH_STATE = os.path.join(_BH, "state") if _BH else ""
@@ -174,6 +203,116 @@ def set_rate_limit(window: str, utilization, resets_at):
         pass
 
 
+FEED_MAX = 200
+_feed_lock = threading.Lock()
+_feed_items: list = []
+_feed_seq = 0
+_feed_session = f"{time.time():.3f}"
+
+
+def _write_atomic(path: str, payload: str):
+    """Temp file + replace, so a reader never sees half a file. On
+    Windows the replace fails while a reader holds the target open; one
+    short retry, then give up (the next write carries everything)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(payload)
+    for attempt in range(3):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.02 * (attempt + 1))
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+
+
+def feed(kind: str, text: str):
+    """One conversation line for a face's chat bar. The whole capped
+    list is rewritten each time, so a dropped write self-heals on the
+    next one. Never raises."""
+    global _feed_seq
+    text = " ".join(str(text).split())
+    if not text:
+        return
+    try:
+        with _feed_lock:
+            _feed_seq += 1
+            _feed_items.append({"id": _feed_seq, "ts": time.time(),
+                                "kind": kind, "text": text[:4000]})
+            del _feed_items[:-FEED_MAX]
+            _write_atomic(_FEED_FILE, json.dumps(
+                {"session": _feed_session, "items": _feed_items}))
+    except Exception:
+        pass
+
+
+def set_ask(kind: str, text: str):
+    """The agent is waiting on the person (a permission ask or a question
+    at the end of a reply). Never raises."""
+    try:
+        _write_atomic(_ASK_FILE, json.dumps(
+            {"ts": time.time(), "kind": kind, "text": str(text)[:1000]}))
+    except Exception:
+        pass
+
+
+def clear_ask(kind: str | None = None):
+    """Nothing is pending any more. With kind, only clears an ask of that
+    kind, so finishing a permission ask can't wipe a newer question."""
+    try:
+        if kind:
+            try:
+                with open(_ASK_FILE, encoding="utf-8") as f:
+                    if json.load(f).get("kind") != kind:
+                        return
+            except (OSError, ValueError):
+                return
+        os.remove(_ASK_FILE)
+    except OSError:
+        pass
+
+
+def take_inbox() -> list[str]:
+    """Lines a face's chat bar sent, oldest first, consumed exactly once.
+    The inbox is renamed away before reading, so a line the face appends
+    mid-read lands in a fresh inbox instead of being lost."""
+    taking = _INBOX_FILE + ".taking"
+    try:
+        os.replace(_INBOX_FILE, taking)
+    except OSError:
+        return []
+    out = []
+    try:
+        with open(taking, encoding="utf-8") as f:
+            for raw in f:
+                try:
+                    text = str(json.loads(raw).get("text") or "").strip()
+                except (ValueError, AttributeError):
+                    continue
+                if text:
+                    out.append(text)
+    except OSError:
+        pass
+    try:
+        os.remove(taking)
+    except OSError:
+        pass
+    return out
+
+
+def reset_session_files():
+    """A fresh voice line starts with no stale ask and no stale inbox
+    (a line typed while backtalk was down is NOT replayed later)."""
+    for p in (_ASK_FILE, _INBOX_FILE):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
 def _player_cmd(path: str) -> list[str] | None:
     if sys.platform == "darwin":
         return ["afplay", "-v", "0.35", path]
@@ -192,13 +331,19 @@ def static_start():
     global _static_proc
     if not _THINKING_SOUND or not os.path.exists(_THINKING_SOUND):
         return
+    if pref("mute_thinking"):
+        return
+    from backtalk import remote
+    if remote.routing():
+        return              # the phone has the voice: keep this PC quiet
     static_stop()
     cmd = _player_cmd(_THINKING_SOUND)
     if not cmd:
         return
     try:
         _static_proc = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW)
         with open(_LOADING_PID_FILE, "w") as f:
             f.write(str(_static_proc.pid))
     except OSError:

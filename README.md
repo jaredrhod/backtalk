@@ -46,6 +46,8 @@ Hold the key. Talk. Let go.
 
 Windows is the newest lane, and the setup runs through the wizard instead of the shell scripts (`install.sh` and `run.sh` are Mac and Linux). Open this folder in Claude Code and say *"read backtalk.md and set me up"*: the wizard installs uv, espeak-ng, the environment, and the models natively, then launches with `uv run python -m backtalk.main`. The ElevenLabs key lives in the `ELEVENLABS_API_KEY` environment variable on Windows for now (Credential Manager support is planned). Hit something rough? The Windows notes in `TROUBLESHOOTING.md` carry the known quirks, and issues are welcome.
 
+**Console windows.** `"console_window"` in backtalk.json decides whether the pieces get a console window on Windows: `"hidden"` (the default: no window at all), `"minimized"` (a window parked on the taskbar), or `"normal"` (a visible window each, the old behavior). It applies to every mission runner (read by `mission.launch`) and, through the home folder's `Start-Jarvis.ps1` / `Restart-Jarvis.ps1`, to the voice line, the face, the hands and the phone gateway (passed on to `fullstack-agent\start.bat` and each `run.bat` as the `JARVIS_CONSOLE` environment variable; unset means `normal`, so running `start.bat` by hand behaves as before). Nothing is lost when hidden: `logs/backtalk.log` is always written, mission output goes to each mission's `runner.log`, and everything the hidden consoles print is appended to `<home>\logs\voice-console.log`, `face-console.log`, `hands-console.log` and `lan-console.log`. A hidden window never holds on an error (nobody could dismiss it); read those logs instead. Choose `"minimized"` if you want to type messages into the voice line's console or close it to hang up; hidden, you hang up by voice ("goodbye <name>") or with `Restart-Jarvis`. Push-to-talk is a global keyboard hook, so it works in every mode. Takes effect on the next launch.
+
 ## The voice
 
 Two engines, and the setup wizard offers you both instead of quietly defaulting.
@@ -58,7 +60,7 @@ Two engines, and the setup wizard offers you both instead of quietly defaulting.
 
 backtalk writes tiny state files while it listens, thinks, and speaks, so anything can watch them and react in real time.
 
-- **[ai-visualizer](https://github.com/jaredrhod/ai-visualizer)** is the matching face: four full-screen visualizers, including the living circuit board from my videos. Point its `bus_dir` at this folder (or set `signals_dir` here to its folder) and it performs your actual conversation, idling, listening, thinking, and speaking along with the voice.
+- **[ai-visualizer](https://github.com/jaredrhod/ai-visualizer)** is the matching face: four full-screen visualizers, including the living circuit board from my videos. Point its `bus_dir` at this folder (or set `signals_dir` here to its folder) and it performs your actual conversation, idling, listening, thinking, and speaking along with the voice. backtalk also publishes the conversation (`.voice_feed`) and whether it's waiting on you (`.voice_ask`), and reads typed lines back from `.voice_inbox`, so the face's chat bar shows the chat, pops open when you're needed, and lets you type replies.
 - **[barehands](https://github.com/jaredrhod/barehands)**: point `barehands_state_dir` at its `state/` folder and the on-screen ring becomes your agent's face, breathing while idle, spinning while thinking, and pulsing with the voice while it talks.
 
 Mind ([ai-memory-vault](https://github.com/jaredrhod/ai-memory-vault)), mouth (this), face (ai-visualizer), hands (barehands).
@@ -100,3 +102,12 @@ Free to use, and always will be. If this helped you out, you can buy me a coffee
 Copyright (c) 2026 Jared Rhodenizer.
 
 Licensed under the GNU Affero General Public License, version 3 or later (AGPL-3.0-or-later). **Use it in your business, commercially, for free.** Run it, change it, build your workflow on top of it, and charge for the work you do with it. The one rule is that it stays open: if you hand it to someone else, or run a modified version as a service other people use, your version ships under this same license with its source available. Credit me when you build on it. Want it inside a closed-source commercial product? Email license@jaredrhod.com. Full terms are in the LICENSE file and at https://www.gnu.org/licenses/agpl-3.0.html
+
+## Missions (live canvas)
+
+Say or type "start mission <task>" and a detached Copilot agent (the deep_model) runs the task while the voice line stays free. Any number of missions run in parallel, except that only one may edit Jarvis itself (task mentions jarvis, backtalk, visualizer, voice line, vault or barehands); a second one is refused. backtalk/mission.py streams each mission's thinking, tool calls, replies and a plain-English explanation every 5 minutes (mission_explain_s in backtalk.json) to .voice_mission/<id>/mission.json. The visualizer serves them at /missions and /mission?id=, and core.js draws one pill per mission next to the logo (spinner while running, title and latest intent as text, purple dot for self-edit missions); click one to open its docked panel. Say "stop all missions" to abort, "mission status" for a spoken update. Needs a restart of both the voice line and the visualizer server to pick up.
+
+### Steering missions by text message (optional)
+
+Off by default. To turn it on, add these to your untracked `backtalk.json`: `owner_name` (your first name), `sms_owner_number` (your mobile, international format, for example `+15551234567`), `sms_reader_script` (a PowerShell script that prints your inbound texts as `@@JSON@@[{"sid":..., "body":...}]` and accepts `-SinceMinutes N -From <number> -Json`) and `sms_twilio_module` (a PowerShell module with `Connect-TwilioService` and `Send-TwilioSms`). Texts from that number go to the newest running mission, or to a specific one with `8: text`, and you get a short text back. Never commit the number; `backtalk.json` is git-ignored.
+

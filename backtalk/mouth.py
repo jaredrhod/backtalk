@@ -50,7 +50,7 @@ import threading
 import numpy as np
 import sounddevice as sd
 
-from backtalk.config import CFG
+from backtalk.config import CFG, NO_WINDOW
 from backtalk.vlog import log
 
 KOKORO_RATE = 24000
@@ -219,7 +219,8 @@ def _stream_elevenlabs(text: str, timeout: float):
         ["ffmpeg", "-loglevel", "quiet", "-i", "pipe:0",
          "-af", el["master"],
          "-f", "s16le", "-ar", str(EL_RATE), "-ac", "1", "pipe:1"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        creationflags=NO_WINDOW)
 
     feed_error: list = []
 
@@ -350,10 +351,27 @@ class Mouth:
     def speaking(self) -> bool:
         return self._speaking.is_set()
 
-    def say(self, text: str):
-        """Queue text (split to sentences) for speech."""
+    def say(self, text: str, feed_kind: str | None = "agent"):
+        """Queue text (split to sentences) for speech. feed_kind tags the
+        line for a face's chat bar (None keeps it off the feed)."""
+        if feed_kind:
+            from backtalk import signals
+            signals.feed(feed_kind, text)
+        if self._silent():
+            return
         for s in split_sentences(text):
             self._q.put((s, None))
+
+    def _silent(self) -> bool:
+        """Silent mode (a UI toggle): replies stay in the chat panel and are
+        never spoken. The bus is parked as if a reply just finished."""
+        from backtalk import signals
+        if not signals.pref("silent"):
+            return False
+        signals.static_stop()
+        signals.set_state("idle")
+        signals.reply_done()
+        return True
 
     def say_chunk(self, text: str, directions=None):
         """Queue text as ONE TTS request, no sentence splitting — fuller
@@ -364,7 +382,7 @@ class Mouth:
         published on the signal bus when this chunk's audio STARTS, which
         is why they travel with it instead of firing at parse time."""
         text = text.strip()
-        if text:
+        if text and not self._silent():
             self._q.put((text, directions or None))
 
     def shut_up(self):
@@ -482,6 +500,15 @@ class Mouth:
             if banked >= int(rate * prebuffer_s):
                 break
         if rate is None:
+            return
+        from backtalk import remote
+        if remote.routing():
+            # A remote page (phone, another computer) has the voice: collect
+            # the whole chunk and hand it over instead of the speakers.
+            if directions:
+                signals.direction(directions)
+            rest = [p for _, p in gen]
+            remote.publish(rate, np.concatenate(head + rest))
             return
         try:
             out = self._get_out(rate)

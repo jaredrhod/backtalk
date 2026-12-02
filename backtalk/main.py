@@ -62,8 +62,14 @@ import threading
 import time
 
 from backtalk import signals
-from backtalk.brain import WarmBrain
 from backtalk.config import CFG
+
+if CFG.get("brain") == "copilot":
+    from backtalk import brain_copilot as _brain_mod
+    from backtalk.brain_copilot import CopilotBrain as WarmBrain
+else:
+    from backtalk import brain as _brain_mod
+    from backtalk.brain import WarmBrain
 from backtalk.ears import (Ears, explain_audio_failure, record_held,
                            warm as warm_ears)
 from backtalk.mouth import Mouth
@@ -226,6 +232,7 @@ def make_permission_gate(mouth):
         if tool == "Bash":   # the FULL command always reaches the log
             log(f"[perm]   full command: {str((tool_input or {}).get('command', ''))[:2000]}")
         ask = f"Permission check. I want to {what}. Yes, no, or details?"
+        signals.set_ask("permission", f"I want to {what}.")
         if not _PERM["hinted"]:
             # the escape hatch announces itself exactly once, at the
             # moment it becomes relevant (a field case: a new user
@@ -233,7 +240,7 @@ def make_permission_gate(mouth):
             _PERM["hinted"] = True
             ask += (" And any time you're done with these checks, say "
                     "stop asking for permission.")
-        mouth.say(ask)
+        mouth.say(ask, feed_kind="ask")
         answer = None
         try:
             deadline = loop.time() + PERM_TIMEOUT_S
@@ -267,14 +274,16 @@ def make_permission_gate(mouth):
                     # not silence
                     log("[perm]   details requested")
                     mouth.say(f"The details: I want to {detail}. "
-                              "Yes or no?")
+                              "Yes or no?", feed_kind="ask")
                     deadline = loop.time() + PERM_TIMEOUT_S
                     continue
                 answer = got
         finally:
             _PERM["fut"] = None
+            signals.clear_ask("permission")
         if answer == _INTERRUPT_ANSWER:
             log("[perm]   turn interrupted, denied silently")
+            signals.feed("perm", "Interrupted, not done.")
             return PermissionResultDeny(
                 behavior="deny",
                 message="Interrupted by the user; the turn is being "
@@ -286,8 +295,10 @@ def make_permission_gate(mouth):
         signals.static_start()
         if approved:
             log("[perm]   approved by voice")
+            signals.feed("perm", "Approved.")
             return PermissionResultAllow(behavior="allow")
         log(f"[perm]   denied: {answer!r}")
+        signals.feed("perm", f"Denied: {answer[:200]}")
         return PermissionResultDeny(
             behavior="deny",
             message=f'Denied by voice. The user said: "{answer[:500]}"',
@@ -339,6 +350,110 @@ def console_match(text):
                     f"slash effort {lvl}"):
             return f"effort:{lvl}"
     return None
+
+
+_MISSION_START = re.compile(
+    r"^\s*(?:jarvis[, ]+)?(?:start|launch|begin)\s+(?:a\s+|the\s+)?"
+    r"mission(?:\s*[:,]|\s+to|\s+on|\s+about)?\s+(.{8,})$",
+    re.I | re.S)
+
+
+_MISSION_TELL = re.compile(
+    r"^\s*(?:jarvis[, ]+)?(?:tell|message|update)\s+(?:the\s+)?"
+    r"(?:(?:latest|current|airplay\s*\w*)\s+)?missions?\s*[:,]?\s+(.{4,})$",
+    re.I | re.S)
+
+
+_NUMWORDS = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve "
+    "thirteen fourteen fifteen sixteen seventeen eighteen nineteen "
+    "twenty".split())}
+
+_MISSION_NUM = re.compile(
+    r"^\s*(?:jarvis[, ]+)?(?:(?:tell|message|update)\s+)?(?:the\s+)?"
+    r"mission\s+(\d{1,3}|[a-z]{3,9})\s*[:,]?\s+(.{4,})$", re.I | re.S)
+
+
+def mission_match(text):
+    """'start mission <task>' launches a background Copilot run on the
+    canvas; 'tell the mission <message>' steers the newest running one;
+    'mission 6 should <message>' steers that numbered one (numbers come
+    from mission.registry); 'stop all missions' ends them; 'mission
+    status' reports. Exact openers only."""
+    norm = " ".join(text.lower().split()).strip(" .,!?")
+    if norm in ("stop the mission", "stop mission", "abort the mission",
+                "cancel the mission", "stop all missions",
+                "stop the missions", "abort all missions"):
+        return ("stop", "")
+    if norm in ("mission status", "missions status", "status of the missions",
+                "how are the missions doing", "check the missions"):
+        return ("status", "")
+    m = _MISSION_START.match(text)
+    if m:
+        return ("start", m.group(1).strip())
+    m = _MISSION_NUM.match(text)
+    if m:
+        w = m.group(1).lower()
+        n = int(w) if w.isdigit() else _NUMWORDS.get(w)
+        if n:
+            return ("tellnum", (n, m.group(2).strip()))
+    m = _MISSION_TELL.match(text)
+    if m:
+        return ("tell", m.group(1).strip())
+    return None
+
+
+def _mission_status_line(mission):
+    run = mission.running_list()
+    allm = mission.all_missions(2 * 3600)
+    done = [m for m in allm if m["status"] == "done"]
+    bad = [m for m in allm if m["status"] in ("failed", "lost", "stopped")]
+    if not allm:
+        return "No missions, sir."
+    parts = [f"{len(run)} running"]
+    if done:
+        parts.append(f"{len(done)} finished")
+    if bad:
+        parts.append(f"{len(bad)} failed or stopped")
+    line = ", ".join(parts) + "."
+    for m in run[:3]:
+        line += f" {m.get('title', 'a mission')}: {m.get('intent') or 'working'}."
+    return line
+
+
+async def mission_watch(mouth, signals):
+    """Every 30 s compare mission states; announce each one that ends.
+    Missing heartbeats flip a run to 'lost' (mission.read) so a dead
+    runner never stays 'running' on the canvas."""
+    from backtalk import mission
+    seen = {}
+    first = True
+    while True:
+        try:
+            reg = mission.registry()
+            if first:
+                for e in reg:
+                    log(f"[mission] #{e['num']} {e['status']}: {e['title']}")
+                run = [e for e in reg if e["status"] == "running"]
+                if run:
+                    signals.feed("sys", "Running missions: " + ", ".join(
+                        f"{e['num']} {e['title']}" for e in run))
+            for m in mission.all_missions(3600):
+                prev = seen.get(m["id"])
+                seen[m["id"]] = m["status"]
+                if first or prev != "running" or m["status"] == "running":
+                    continue
+                title = m.get("title", "A mission")
+                word = {"done": "finished", "failed": "failed",
+                        "lost": "lost contact", "stopped": "was stopped"
+                        }.get(m["status"], m["status"])
+                signals.feed("sys", f"Mission {title}: {word}.")
+                if not mouth.speaking:
+                    mouth.say(f"Mission {title} {word}.")
+        except Exception as e:
+            log(f"[mission] watcher: {e}")
+        first = False
+        await asyncio.sleep(30)
 
 
 def _write_config_key(key, value):
@@ -579,6 +694,20 @@ def _typed_reader(q: "queue.Queue[str]"):
                 sys.stdout.flush()
 
 
+def _inbox_reader(q: "queue.Queue[str]"):
+    """The face's chat bar -> typed messages (daemon thread). Same
+    channel as the terminal, so a line typed in the face is a normal
+    typed turn: it answers a pending permission ask, interrupts a reply,
+    and runs voice-console phrases, exactly like typing here."""
+    while True:
+        for line in signals.take_inbox():
+            line = _join_paste(line)
+            if line:
+                print(f"[chat]   {line}", flush=True)
+                q.put(line)
+        time.sleep(0.25)
+
+
 async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
     """First sentence ships alone (fast start); the rest go in
     2-sentence breaths — fuller chunks get livelier prosody (single
@@ -587,7 +716,7 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
     first = True
     batch: list[str] = []
     pending: list[str] = []          # directions waiting for their chunk
-
+    last = [""]                      # the newest spoken sentence
     def emit(raw: str):
         nonlocal first, batch, pending
         # STAGE DIRECTIONS: your agent may write <<anything>> inline. It is
@@ -605,6 +734,8 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
         s = " ".join(raw.replace("`", "").split()).strip()
         if not s:
             return
+        signals.feed("agent", s)
+        last[0] = s
         if first:
             log(f"[{NAME}] ({time.time()-t0:.1f}s to first) {s}"
                 + (f"  <directions: {pending}>" if pending else ""))
@@ -625,6 +756,9 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
         if batch:
             mouth.say_chunk(" ".join(batch), pending)
             pending = []
+        if last[0].rstrip("\"')").endswith("?"):
+            # the reply ended on a question: a face opens its chat bar
+            signals.set_ask("question", last[0])
         if first:
             # Zero sentences yielded (brain error / empty turn): nothing
             # will ever dequeue, so nothing resets the bus — park it here.
@@ -656,14 +790,14 @@ async def amain():
     resume_id = None
     if CFG.get("resume_last_session"):
         try:
-            from backtalk.brain import SESSION_FILE
-            with open(SESSION_FILE) as f:
+            with open(_brain_mod.SESSION_FILE) as f:
                 resume_id = f.read().strip() or None
         except OSError:
             resume_id = None
 
     mouth = Mouth()
     ears = Ears()
+    signals.reset_session_files()
     brain = WarmBrain(model=model,
                       can_use_tool=make_permission_gate(mouth),
                       resume_id=resume_id)
@@ -674,7 +808,17 @@ async def amain():
     log(f"[backtalk] up — agent={NAME} dir={CFG['agent_dir']} "
         f"model={brain.model} mic={mode} "
         f"(say 'goodbye {NAME.lower()}' to hang up)")
-    mouth.say(CFG["greeting"])
+    # The mission registry is read first: before the chat shows anything
+    # and before the greeting, so we say where we left off.
+    brief = ""
+    try:
+        from backtalk import mission as _mission
+        brief = _mission.resume_brief()
+    except Exception as e:
+        log(f"[mission] registry read failed: {e}")
+    if brief:
+        signals.feed("sys", brief)
+    mouth.say(CFG["greeting"] + (" " + brief if brief else ""))
 
     loop = asyncio.get_event_loop()
     # Warm the engines while the greeting plays: the STT model load and
@@ -699,10 +843,12 @@ async def amain():
         kind = ("timed out" if isinstance(e, asyncio.TimeoutError)
                 else f"failed: {e!r}"[:220])
         log(f"[backtalk] BRAIN CONNECT {kind}")
+        _who = ("GitHub Copilot" if CFG.get("brain") == "copilot"
+                else "Claude Code")
         mouth.say("Bad news. The voice and the face are fine, but I "
-                  "couldn't reach my brain, the Claude Code session. "
+                  f"couldn't reach my brain, the {_who} session. "
                   "Check this window for the error. The usual causes: "
-                  "Claude Code isn't signed in, the internet is down, "
+                  f"{_who} isn't signed in, the internet is down, "
                   "or the plan is out of usage.")
         mouth.wait_done(timeout=30)
         raise SystemExit(1)
@@ -721,8 +867,13 @@ async def amain():
     speak_task: asyncio.Task | None = None
     typed_q: "queue.Queue[str]" = queue.Queue()
     threading.Thread(target=_typed_reader, args=(typed_q,), daemon=True).start()
+    threading.Thread(target=_inbox_reader, args=(typed_q,), daemon=True).start()
+    from backtalk import remote
+    remote.start(typed_q)
+    from backtalk import smsbridge
+    smsbridge.start()
     typed_fut: asyncio.Future | None = None
-
+    mission_task = asyncio.create_task(mission_watch(mouth, signals))
     async def run_console(verb):
         """One voice-console verb. The current reply was already
         cancelled and awaited by handle(); the pipe gets drained here
@@ -862,6 +1013,8 @@ async def amain():
         told apart from speech that began before the ask even existed."""
         nonlocal speak_task
         log(f"[you]    {text}")
+        signals.feed("you", text)
+        signals.clear_ask("question")
         # A pending spoken permission ask owns the next utterance IF
         # that utterance started after the ask was posed. Speech that
         # began earlier is the user interrupting the turn, not
@@ -905,6 +1058,7 @@ async def amain():
             return False
         if speak_task and not speak_task.done():
             log("[turn] interrupted mid-reply by new input")
+            signals.feed("sys", "Interrupted.")
             _deny_pending()          # an ask never outlives its turn
             speak_task.cancel()
             mouth.shut_up()
@@ -924,6 +1078,45 @@ async def amain():
         verb = verb or console_match(text)
         if verb:
             await run_console(verb)
+            return True
+        mcmd = mission_match(text)
+        if mcmd:
+            from backtalk import mission
+            kind, arg = mcmd
+            if kind == "start":
+                mid, why = mission.launch(arg)
+                if mid:
+                    n = len(mission.running_list())
+                    mouth.say(f"Mission launched. {n} running now. Watch "
+                              "the icons top left, sir.")
+                else:
+                    mouth.say("Another mission is already working on "
+                              "Jarvis itself. Only one of those at a "
+                              "time. Research missions are unlimited.")
+            elif kind == "stop":
+                n = mission.stop()
+                mouth.say(f"Stopping {n} mission{'s' if n != 1 else ''}."
+                          if n else "Nothing is running.")
+            elif kind == "tell":
+                run = mission.running_list()
+                if run and mission.tell(run[-1]["id"], arg):
+                    mouth.say(f"Passed to {run[-1].get('title', 'the mission')}.")
+                else:
+                    mouth.say("No mission is running to tell, sir.")
+            elif kind == "tellnum":
+                num, msg = arg
+                mid, st = mission.num_to_id(num)
+                if not mid:
+                    mouth.say(f"There is no mission {num}, sir.")
+                elif st != "running":
+                    mouth.say(f"Mission {num} is {st}, sir. Nobody to tell.")
+                elif mission.tell(
+                        mid, f"New instruction from {CFG['owner_name']}: {msg}"):
+                    mouth.say(f"Passed to mission {num}.")
+                else:
+                    mouth.say(f"Mission {num} did not take it, sir.")
+            elif kind == "status":
+                mouth.say(_mission_status_line(mission))
             return True
         signals.set_state("thinking")
         signals.static_start()
@@ -1003,6 +1196,8 @@ async def amain():
                 mic_fut = None
                 if g != _MIC["gen"]:
                     continue             # captured before a switch
+                if text:
+                    remote.mark_pc()
                 if text and not await handle(text):
                     return
                 continue
@@ -1013,6 +1208,7 @@ async def amain():
                              and not _PERM["fut"].done())
                 if speak_task and not speak_task.done() and not perm_wait:
                     log("[turn] interrupted mid-reply — key pressed")
+                    signals.feed("sys", "Interrupted.")
                     speak_task.cancel()          # the button = interrupt
                 # During a permission ask the TURN stays alive; the
                 # press only silences playback and records the answer.
@@ -1047,6 +1243,7 @@ async def amain():
                     log("[ptt] (tap or empty — ignored)")
                     signals.set_state("idle")
                     continue
+                remote.mark_pc()
                 if not await handle(text, spoke_from=press_t):
                     return
     except KeyboardInterrupt:
@@ -1058,6 +1255,7 @@ async def amain():
         mouth.shutdown()  # restores the music on Ctrl-C / crash paths too
         signals.static_stop()
         signals.set_state("idle")
+        signals.clear_ask()
         await brain.stop()
         log("[backtalk] hung up")
 
